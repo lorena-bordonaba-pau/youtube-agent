@@ -3,6 +3,49 @@
 All notable changes to this project are documented here.
 Format based on [Keep a Changelog](https://keepachangelog.com/1.1.0/).
 
+## [Unreleased]
+
+### Fixed
+- **`yt_report`: concentration was overstated.** It divided the top 2 videos by
+  the top-20 total, leaving the rest of the catalogue out. It is now a share of
+  ALL channel views over the same `--top-days` window, for the top 1/2/5/10/20.
+  The old figure survives as `top2_share_within_top20_pct`.
+- **`yt_report`: snapshots compared unlike periods.** A 90-day run was diffed
+  against a 28-day one, or against another channel. Snapshots now store
+  `channel_id`, `window_days`, `top_days` and `taken_at`, and the change is
+  only computed against a snapshot with the same ones.
+- **`yt_report`: cache keys ignored the channel, and `cache_hit` was always
+  false.** Keys include the channel id; `cache_hit` is true if any section was
+  reused and the notes list it per section.
+- **`ingest_studio_csv`: numbers.** `5,3%`, `1.234` and `12.345,67` are parsed
+  correctly in Spanish and English formats; an empty cell is `None`, not 0.
+- **`ingest_studio_csv`: a CTR of 0 % was dropped** from the mean. It is kept.
+  The output now reports the simple mean and the impression-weighted CTR under
+  separate names.
+- **`ingest_studio_csv`: history was overwritten.** Every import also appends
+  to `data/history/studio_ctr_observations.jsonl` with period, channel and a
+  content-version note. `studio_ctr.json` keeps the latest value per video.
+- **`yt_outliers_channels` used the mean, `competitor_board` the median.** Both
+  now use the median through the new `lib/performance.py`. The freshness
+  labels are English (`hot` / `warm` / `cold`).
+- **`kw_research`: a failed query read as "no demand".** `demand_status` is now
+  success / no_results / partial / unavailable / rate_limited; when the source
+  fails the demand and opportunity scores are `null`, not 0.
+- **`topic_tam`: thinner evidence, honest limits.** No projection without >= 5
+  mature videos from >= 3 independent channels; each channel weighs the same;
+  videos under 14 days are left out of the ratios; the result carries
+  `confidence`, `ratio_basis` and the videos/channels used. A title with no
+  language signal is `unknown`, not foreign ("Agentes IA: tutorial completo"
+  used to count as foreign). floor / ceiling are documented as p25 / p90, not bounds.
+
+### Added
+- `tools/lib/performance.py`: one definition of baseline, relative
+  performance, percentiles, concentration, CTR aggregation, confidence and
+  locale-aware number parsing.
+- `tools/experiments.py`: hypothesis -> actuals log with hit rate and forecast
+  error, the first piece of a decision-to-outcome learning loop.
+- 10 tests for the above, built on the worked examples from the review.
+
 ## [0.6.0] — 2026-09-29
 
 ### Added

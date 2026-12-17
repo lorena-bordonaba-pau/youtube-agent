@@ -25,7 +25,7 @@ Require OAuth. Private data for the authorised channel.
 
 | Tool | What it does | Command | `source` | Quota |
 |---|---|---|---|---|
-| `yt_report` | Full report + snapshot to history | `python3 tools/yt_report.py [--days 28]` | `youtube_api` | low |
+| `yt_report` | Full report + snapshot to history. Concentration (top 1/2/5/10/20) is a share of the WHOLE channel over `--top-days`; the change vs the last snapshot only compares the same channel and the same windows | `python3 tools/yt_report.py [--days 28]` | `youtube_api` | low |
 | `yt_analytics` | Daily series: views, retention, subs, engagement | `python3 tools/yt_analytics.py [--days 28]` | `youtube_api` | low |
 | `yt_top_videos` | Videos by views or by retention | `python3 tools/yt_top_videos.py [--days 90] [--limit 25] [--by-retention]` | `youtube_api` | low |
 | `yt_video_analytics` | Day-by-day evolution of one video | `python3 tools/yt_video_analytics.py --video ID` | `youtube_api` | low |
@@ -42,10 +42,10 @@ Require OAuth. Private data for the authorised channel.
 | `yt_channel_stats` | Subs, views, video count | `python3 tools/yt_channel_stats.py [--channel ID]` | `youtube_api` | low |
 | `yt_recent_videos` | Recent videos, with or without stats | `python3 tools/yt_recent_videos.py [--channel ID] [--limit 15] [--stats]` | `youtube_api` | low |
 | `yt_video_stats` | Views, likes, duration, tags | `python3 tools/yt_video_stats.py --video ID[,ID2]` | `youtube_api` | low |
-| `yt_outliers_channels` | Outliers across competitors and inspirations | `python3 tools/yt_outliers_channels.py [--min-ratio 2.0] [--sample 30] [--list competitors]` | `derived` | medium |
+| `yt_outliers_channels` | Outliers across competitors and inspirations; `ratio` = views / the channel's MEDIAN (same definition as the board, see `lib/performance.py`) | `python3 tools/yt_outliers_channels.py [--min-ratio 2.0] [--sample 30] [--list competitors]` | `derived` | medium |
 | `yt_outliers_playlist` | Outliers from your saved playlist | `python3 tools/yt_outliers_playlist.py [--days 7]` | `derived` | medium |
 | `competitor_board` | Data for the competitor board artifact (`artifacts/competitor-board/`): every long-form video of the last 6 months per channel, outlier = views / channel median, likely ad-bought views flagged, thumbnails embedded. Prints `publish_files` for the Artifact tool | `python3 tools/competitor_board.py --list competitors \| --handles @a @b \| --handles-file list.json [--own none]` | `derived` (+ `heuristic` ad flag) | low (~3 u/channel) |
-| `topic_tam` | TAM and expected views for a topic, from the competitor board data: videos and channels on it, views it moved, its ratio spread, and your median × its 25/50/90th percentile ratio as floor / expected / ceiling, plus your own record on it | `python3 tools/topic_tam.py --topic "Name::regex" [--topic ...] [--market-factor F]` | `heuristic` | none (reads the board) |
+| `topic_tam` | TAM and expected views for a topic, from the competitor board data: videos and channels on it, views it moved, its ratio spread, and your median × its 25/50/90th percentile ratio (channel-weighted; needs ≥5 mature videos from ≥3 channels) as floor / expected / ceiling with a confidence, plus your own record on it | `python3 tools/topic_tam.py --topic "Name::regex" [--topic ...] [--market-factor F]` | `heuristic` | none (reads the board) |
 | `yt_search` | Search YouTube and flag outliers | `python3 tools/yt_search.py --query "..." [--limit 10]` | `derived` | **100 u/query** |
 | `yt_discover_channels` | **Candidate channels from search terms**, any language: who already wins with your audience. Proposes, never writes | `python3 tools/yt_discover_channels.py --terms "a; b" [--min-views N] [--bias-language]` | `derived` | **100 u/term** |
 | `yt_thumbnails` | Download thumbnails + pixel metrics | `python3 tools/yt_thumbnails.py --video ID` | `derived` | low |
@@ -58,7 +58,7 @@ must declare it is an own estimate.
 
 | Tool | What it does | Command | `source` |
 |---|---|---|---|
-| `kw_research` 🔑 | Keywords by proxy: demand + competition | `python3 tools/kw_research.py --kw "a; b" [--deep] [--no-competition]` | `heuristic` |
+| `kw_research` 🔑 | Keywords by proxy: demand + competition. `demand_status` separates no results from a failed source (unknown demand is never scored 0) | `python3 tools/kw_research.py --kw "a; b" [--deep] [--no-competition]` | `heuristic` |
 | `score_titles` | Scores titles 0-100 with the channel's rubric | `python3 tools/score_titles.py --title "A \|\| B"` | `heuristic` |
 | `score_thumbnail` 🔑 | Scores the automatic 40%; the 60% is left to visual judgement | `python3 tools/score_thumbnail.py --video ID \| --image PATH [--title "..."]` | `heuristic` |
 
@@ -132,7 +132,8 @@ field is filled in by hand.
 |---|---|---|
 | `init` | Harness status (run by the start-up hook) | `python3 tools/init.py` |
 | `auth_setup` | Re-authorise with Google. **Opens a browser** | `python3 tools/auth_setup.py` |
-| `ingest_studio_csv` | Ingests CTR and impressions from the Studio CSV | `python3 tools/ingest_studio_csv.py --csv path.csv` |
+| `ingest_studio_csv` | Ingests CTR and impressions from the Studio CSV (Spanish and English number formats). Reports the simple AND the impression-weighted CTR; appends every import to `studio_ctr_observations.jsonl` | `python3 tools/ingest_studio_csv.py --csv path.csv [--channel-id UC… --period-start D --period-end D --note "thumbnail v2"]` |
+| `experiments` | Experiment log: register a hypothesis before publishing, record actuals at 24h/7d/28d, then `summary` gives the recommendation hit rate and forecast error. Not a causal test | `python3 tools/experiments.py add --topic T --hypothesis H --baseline-views N [--expect-views-7d N] \| measure EXP-001 --window 7d --views N \| list \| summary` |
 | `yt_channels_list` | Lists the configured channels; adds or removes one **after the creator says yes** | `python3 tools/yt_channels_list.py [--list competitors] [--add ID --to LIST --name N --notes W \| --remove ID]` |
 
 ## Quota

@@ -486,6 +486,156 @@ def test_topic_tam_projects_from_the_topic_not_the_title():
     assert tt.is_home("How I use Claude", "en"), "English channels have no foreign split"
     assert tt.is_home("Anything at all", "ja"), "unlisted languages count as home"
 
+# --- statistical correctness (shared performance library) -----------------
+
+def test_studio_numbers_parse_in_spanish_and_english():
+    """`5,3%`, `1.234` impressions and `12.345,67` were read as 5.3 / 1.234 / 0."""
+    from lib.performance import parse_number as pn
+    assert pn("5,3%", "pct") == 5.3 and pn("5.3%", "pct") == 5.3
+    assert pn("1.234", "int") == 1234 and pn("1,234", "int") == 1234
+    assert pn("1.234.567", "int") == 1234567
+    assert pn("12.345,67") == 12345.67 and pn("12,345.67") == 12345.67
+    assert pn("1,5", "int") == 1.5, "a lone separator not followed by 3 digits is decimal"
+    assert pn("0") == 0 and pn("0,0%", "pct") == 0
+    assert pn("") is None and pn("—") is None and pn(None) is None, \
+        "missing data must not become 0"
+
+
+def test_ctr_zero_is_kept_and_the_weighted_mean_is_reported_apart():
+    """A: 900 impressions at 0% and B: 100 at 10%. Simple mean 5, pooled CTR 1.
+    The old code dropped the 0% and returned 10."""
+    from lib.performance import ctr_summary
+    r = ctr_summary([{"ctr_pct": 0.0, "impressions": 900},
+                     {"ctr_pct": 10.0, "impressions": 100},
+                     {"ctr_pct": None, "impressions": 50}])
+    assert r["simple_mean_ctr_pct"] == 5.0
+    assert r["weighted_ctr_pct"] == 1.0
+    assert r["videos_with_ctr"] == 2 and r["videos_missing_ctr"] == 1
+
+
+def test_studio_import_keeps_history_and_missing_is_not_zero():
+    import ingest_studio_csv as ing
+    assert ing.num("5,3", "pct") == 5.3 and ing.num("", "pct") is None
+    src = (TOOLS / "ingest_studio_csv.py").read_text(encoding="utf-8")
+    assert "studio_ctr_observations.jsonl" in src and 'open(OBSERVACIONES, "a"' in src, \
+        "imports must append observations, not only overwrite per video"
+
+
+def test_concentration_uses_the_whole_channel_as_denominator():
+    """Channel 100k, top20 50k, top2 20k: dependence is 20%, not 40%."""
+    from lib.performance import concentration
+    views = [10000, 10000] + [1000] * 18          # sums to 38000 here; total is 100000
+    c = concentration(views, 100000)
+    assert c["top2_pct"] == 20.0 and c["top1_pct"] == 10.0
+    assert c["top20_pct"] == 38.0
+    assert concentration(views, 0)["top2_pct"] is None
+
+
+def test_every_tool_defines_an_outlier_the_same_way():
+    """1k 1k 1k 3k 10k: the 3k video is 3x the median and 0.94x the mean. One
+    definition (the median) so two tools cannot disagree about it."""
+    from lib.performance import baseline, relative, flag_outliers
+    views = [1000, 1000, 1000, 3000, 10000]
+    assert baseline(views) == 1000 and relative(3000, baseline(views)) == 3.0
+    items = [{"views": v} for v in views]
+    base_v, hits = flag_outliers(items, 2.0)
+    assert base_v == 1000 and [h["views"] for h in hits] == [3000, 10000]
+    import yt_outliers_channels as yoc, competitor_board as cb
+    for mod in (yoc, cb):
+        assert "performance." in (TOOLS / f"{mod.__name__}.py").read_text(encoding="utf-8"), \
+            f"{mod.__name__} does not use the shared definition"
+    assert "sum(s[\"views\"] for s in stats) / len(stats)" not in \
+        (TOOLS / "yt_outliers_channels.py").read_text(encoding="utf-8").split("mean = ")[0]
+
+
+def test_snapshots_only_compare_same_channel_and_windows(tmp_path=None):
+    """A 90-day report against a 28-day one is not a drop, and another
+    channel's snapshot is not a baseline."""
+    import tempfile
+    import yt_report as yr
+    d = Path(tempfile.mkdtemp())
+    yr.SNAPSHOTS = d / "snapshots.jsonl"
+    rows = [
+        {"date": "2026-11-01", "channel_id": "UC_A", "window_days": 90, "top_days": 90, "views": 900},
+        {"date": "2026-11-10", "channel_id": "UC_B", "window_days": 28, "top_days": 90, "views": 5},
+        {"date": "2026-11-15", "window_days": 28, "views": 7},          # legacy: no channel
+        {"date": "2026-11-20", "channel_id": "UC_A", "window_days": 28, "top_days": 90, "views": 300},
+    ]
+    yr.SNAPSHOTS.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+    prev, skipped = yr.snapshot_previo("UC_A", 28, 90)
+    assert prev["date"] == "2026-11-20" and skipped == 3
+    assert yr.snapshot_previo("UC_A", 7, 90)[0] is None
+    assert yr.snapshot_previo("UC_C", 28, 90)[0] is None
+
+
+def test_report_cache_is_keyed_by_channel_and_reports_hits():
+    src = (TOOLS / "yt_report.py").read_text(encoding="utf-8")
+    assert "{channel_id}" in src, "cache keys must include the channel id"
+    assert "any(cache_hits.values())" in src, "cache_hit must reflect reused data"
+
+
+def test_keyword_source_failure_is_not_zero_demand():
+    """A dead connection returned [] and read as 'nobody searches this'."""
+    import kw_research as kw
+    real = kw.urllib.request.urlopen
+
+    def boom(*a, **k):
+        raise OSError("network down")
+    kw.urllib.request.urlopen = boom
+    try:
+        d = kw.demanda("agentes ia", deep=False)
+    finally:
+        kw.urllib.request.urlopen = real
+    assert d["demand_status"] == "unavailable"
+    assert d["demand_score"] is None, "unknown demand must not be scored as 0"
+    assert kw._rollup(["success", "unavailable"]) == "partial"
+    assert kw._rollup(["no_results"]) == "no_results"
+
+
+def test_topic_tam_needs_independent_channels_and_does_not_misread_spanish():
+    import topic_tam as tt
+    # one prolific channel: enough videos, not enough independent channels
+    one = [{"title": f"Claude skills {i}", "ch": "solo", "id": str(i), "views": 1000,
+            "ratio": 2.0} for i in range(8)]
+    out = tt.measure(one, "skills", 10000, 1.0)
+    assert out["expected"] is None and "independent channels" in out["expected_blocked_by"]
+    # a Spanish title with no function words is unknown, not foreign
+    assert tt.language_of("Agentes IA: tutorial completo", "es") == "unknown"
+    assert tt.language_of("How I built my AI agents", "es") == "foreign"
+    assert tt.language_of("Cómo usar Claude para tu marca", "es") == "home"
+    assert tt.language_of("anything", "en") == "home"
+    # young videos are left out of the ratios
+    from datetime import datetime, timedelta, timezone
+    new = (datetime.now(timezone.utc) - timedelta(days=3)).isoformat()
+    old = (datetime.now(timezone.utc) - timedelta(days=60)).isoformat()
+    vids = [{"title": f"skills para marketing {i}", "ch": f"c{i}", "id": str(i), "views": 100,
+             "ratio": 2.0, "published_at": new if i < 2 else old} for i in range(8)]
+    m = tt.measure(vids, "skills", 10000, 1.0)
+    assert m["videos_immature_excluded"] == 2
+    assert m["expected"]["videos_used"] == 6 and m["expected"]["channels_used"] == 6
+    assert m["expected"]["floor"] <= m["expected"]["mid"] <= m["expected"]["ceiling"]
+    # 4 mature videos is below the minimum: blocked, and it says why
+    few = tt.measure(vids[:6], "skills", 10000, 1.0)
+    assert few["expected"] is None and "has 4 from 4" in few["expected_blocked_by"]
+
+
+def test_experiment_summary_counts_hits_and_forecast_error():
+    import experiments as ex
+    items = [
+        {"id": "EXP-001", "status": "measured", "baseline_views": 5000,
+         "expected": {"views_7d": 10000}, "actual": {"7d": {"views": 8000}}},
+        {"id": "EXP-002", "status": "measured", "baseline_views": 5000,
+         "expected": {}, "actual": {"7d": {"views": 2000}}},
+        {"id": "EXP-003", "status": "pending", "baseline_views": 5000,
+         "expected": {"views_7d": 9000}, "actual": {}},
+    ]
+    s = ex.summarise(items, "7d")
+    assert s["measured"] == 2 and s["pending"] == 1
+    assert s["hits"] == 1 and s["hit_rate_pct"] == 50.0
+    assert s["median_forecast_error_pct"] == 25.0       # |8000-10000| / 8000
+    assert s["confidence"] == "low"
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failed = 0

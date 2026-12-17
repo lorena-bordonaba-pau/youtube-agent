@@ -1,7 +1,13 @@
 #!/usr/bin/env python3
-"""Outliers across the configured competitor and inspiration channels."""
+"""Outliers across the configured competitor and inspiration channels.
+
+A video's `ratio` is its views over the MEDIAN of its channel's recent uploads
+(lib/performance.py), the same definition competitor_board.py uses. It used to
+be the mean, which let one viral video hide itself and made the two tools
+disagree about the same video.
+"""
 from lib import base  # noqa: F401
-from lib import cache, yt_data
+from lib import cache, performance, yt_data
 from lib.contract import (EXIT_NO_DATA, SOURCE_DERIVED, ToolError, emit, main,
                           parser, envelope)
 
@@ -19,11 +25,13 @@ def analizar(entry: dict, min_ratio: float, sample_size: int) -> dict:
     vids = yt_data.channel_videos(entry["channel_id"], sample_size)
     stats = yt_data.video_stats([v["video_id"] for v in vids])
     if not stats:
-        return {**entry, "subs": info["subscribers"], "mean": 0, "outliers": []}
+        return {**entry, "subs": info["subscribers"], "median": 0, "mean": 0,
+                "sample": 0, "confidence": "low", "outliers": []}
+    median = performance.baseline(s["views"] for s in stats)
     mean = sum(s["views"] for s in stats) / len(stats)
     outliers = []
     for s in stats:
-        ratio = round(s["views"] / mean, 2) if mean else 0
+        ratio = performance.relative(s["views"], median) or 0
         if ratio >= min_ratio:
             days = _dias(s["published_at"])
             outliers.append({
@@ -32,12 +40,14 @@ def analizar(entry: dict, min_ratio: float, sample_size: int) -> dict:
                 "duration": s["duration"], "published_at": s["published_at"],
                 "days": days,
                 # A year-old outlier is not an opportunity: it is history.
-                "freshness": ("caliente" if days <= 30 else "tibio" if days <= 90
-                             else "frio"),
+                "freshness": performance.freshness(days),
                 "description_preview": (s["description"] or "")[:200],
             })
     return {
-        **entry, "subs": info["subscribers"], "mean": int(mean),
+        **entry, "subs": info["subscribers"], "median": int(median),
+        "mean": int(mean), "sample": len(stats),
+        # Under 8 videos the median is an anecdote: flag the ratios as shaky.
+        "confidence": performance.confidence(len(stats), 1),
         "outliers": sorted(outliers, key=lambda o: o["ratio"], reverse=True),
     }
 
@@ -73,7 +83,7 @@ def run():
                              if o.get("days", 0) <= args.max_days]
         return payload_data
 
-    key = f"{TOOL}:{args.items or 'all'}:{args.min_ratio}:{args.sample}"
+    key = f"{TOOL}:v2:{args.items or 'all'}:{args.min_ratio}:{args.sample}"
     payload_data, hit = cache.memo("other_channel", key, fetch, not args.no_cache)
     payload_data = filtrar_por_edad(payload_data)
 
@@ -82,7 +92,13 @@ def run():
                 {"channels": payload_data, "total_outliers": total},
                 {"list": args.items or "all", "min_ratio": args.min_ratio,
                  "sample": args.sample}, hit,
-                notes=["`ratio` = views / mean of THAT channel's last N uploads.",
+                notes=["`ratio` = views / MEDIAN of THAT channel's last N uploads "
+                       "(same definition as competitor_board.py). The mean is "
+                       "still returned as `mean` for reference only.",
+                       "`confidence` is low when the sample has under 8 videos; "
+                       "do not generalise from one channel's single spike.",
+                       "A young video is compared with older, fully-matured "
+                       "ones: its ratio can still grow. See `days`.",
                        f"Filtered to outliers <= {args.max_days} days old. "
                        "An old one is not an opportunity, it is history.",
                        "Comparing views across lists in different languages is NOT "
@@ -95,7 +111,7 @@ def run():
             if not c["outliers"]:
                 continue
             out.append(f"\n### {c['list_type'].upper()} — {c['name']} "
-                       f"({yt_data.fmt(c['subs'])} subs, mean {yt_data.fmt(c['mean'])})\n")
+                       f"({yt_data.fmt(c['subs'])} subs, median {yt_data.fmt(c['median'])})\n")
             out.append(base.md_table(c["outliers"],
                                      ["title", "views", "ratio", "days", "freshness",
                                       "engagement_rate", "duration"]))
