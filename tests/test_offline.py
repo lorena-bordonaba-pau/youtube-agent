@@ -595,15 +595,17 @@ def test_legacy_flat_files_are_imported_once_and_left_in_place():
     snap, obs = d / "snapshots.jsonl", d / "obs.jsonl"
     snap.write_text(json.dumps({"date": "2026-10-01", "subs": 5, "views": 9, "window_days": 28}) + "\n")
     obs.write_text(json.dumps({"video_id": "v", "ctr_pct": 4.0}) + "\n")
-    old = (db.LEGACY_SNAPSHOTS, db.LEGACY_OBSERVATIONS)
-    db.LEGACY_SNAPSHOTS, db.LEGACY_OBSERVATIONS = snap, obs
+    old = (db.LEGACY_SNAPSHOTS, db.LEGACY_OBSERVATIONS, db.DEFAULT_DB_PATH)
+    db.LEGACY_SNAPSHOTS, db.LEGACY_OBSERVATIONS, db.DEFAULT_DB_PATH = snap, obs, d / "t.db"
     try:
         db.connect(d / "t.db")
         con = db.connect(d / "t.db")            # second open must not import again
         assert con.execute("SELECT COUNT(*) FROM snapshots").fetchone()[0] == 1
         assert con.execute("SELECT COUNT(*) FROM studio_observations").fetchone()[0] == 1
+        other = db.connect(d / "demo.db")       # another database never gets them
+        assert other.execute("SELECT COUNT(*) FROM snapshots").fetchone()[0] == 0
     finally:
-        db.LEGACY_SNAPSHOTS, db.LEGACY_OBSERVATIONS = old
+        db.LEGACY_SNAPSHOTS, db.LEGACY_OBSERVATIONS, db.DEFAULT_DB_PATH = old
     assert snap.exists() and obs.exists(), "legacy data must not be deleted"
 
 
@@ -673,6 +675,161 @@ def test_experiment_summary_counts_hits_and_forecast_error():
     assert s["hits"] == 1 and s["hit_rate_pct"] == 50.0
     assert s["median_forecast_error_pct"] == 25.0       # |8000-10000| / 8000
     assert s["confidence"] == "low"
+
+
+# --- roadmap tools: trend radar, gaps, comments, storytelling, packaging ----
+
+def _obs(video_id, ch, title, v0, v1, published="2026-12-01T00:00:00"):
+    return {"video_id": video_id, "ch": ch, "title": title, "published_at": published,
+            "readings": [("2026-12-01T00:00:00", v0), ("2026-12-08T00:00:00", v1)]}
+
+
+def test_trend_radar_needs_two_readings_and_independent_channels():
+    import trend_radar as tr
+    growing = [_obs(str(i), f"c{i}", f"agentes de marketing {i}", 1000, 8000) for i in range(4)]
+    m = tr.measure(growing, "agentes", "es", 45)
+    assert m["views_gained"] == 28000 and m["videos_with_2_readings"] == 4
+    assert m["channels"] == 4 and m["opportunity"] is not None
+    solo = [_obs(str(i), "one", f"agentes de marketing {i}", 1000, 9000) for i in range(4)]
+    m = tr.measure(solo, "agentes", "es", 45)
+    assert m["opportunity"] is None and "habit" in " ".join(m["caveats"])
+    once = [{**v, "readings": v["readings"][:1]} for v in growing]
+    m = tr.measure(once, "agentes", "es", 45)
+    assert m["views_gained"] == 0 and m["opportunity"] is None
+    assert "two readings" in " ".join(m["caveats"]) or "no video" in " ".join(m["caveats"])
+
+
+def test_market_gap_requires_strength_abroad_and_little_at_home():
+    import market_gaps as mg
+    abroad = [{"title": f"How I built my AI agents {i}", "ch": f"us{i}", "id": f"a{i}",
+               "views": 90000, "ratio": 3.0} for i in range(3)]
+    g = mg.assess(abroad, "agents|agentes", "es")
+    assert g["gap"] and g["abroad_channels"] == 3
+    home = [{"title": "Cómo crear agentes para tu marca", "ch": "es1", "id": "h1",
+             "views": 50000, "ratio": 2.5}]
+    g = mg.assess(abroad + home, "agents|agentes", "es")
+    assert not g["gap"] and g["home_strong"] == 1, "a strong video at home closes the gap"
+    unknown = [{"title": "Agentes IA: tutorial completo", "ch": "es2", "id": "h2",
+                "views": 10, "ratio": 1.0}]
+    g = mg.assess(abroad + unknown, "agents|agentes", "es")
+    assert g["language_unknown"] == 1, "no language signal is never counted as abroad"
+
+
+def test_comments_are_sorted_and_anonymised():
+    import audience_insights as ai
+    cs = [{"text": "¿Cómo conecto esto con n8n sin programar? escríbeme a ana@mail.com", "replies": 0},
+          {"text": "Podrías hacer un tutorial de Zapier @Marta https://x.co/a", "replies": 2},
+          {"text": "No funciona, demasiado rápido", "replies": 1},
+          {"text": "¿Cuánto cuesta el curso?", "replies": 0},
+          {"text": "Great video", "replies": 0}]
+    r = ai.analyse(cs, ["n8n", "Zapier"])
+    c = r["counts"]
+    assert c["questions"] == 2 and c["requests"] == 1 and c["objections"] == 1
+    assert c["buying_signals"] == 1 and r["questions_without_reply"] == 2
+    assert r["tools_mentioned"] == {"n8n": 1, "Zapier": 1} and r["level"]["beginner_signals"] == 1
+    dump = json.dumps(r, ensure_ascii=False)
+    assert "ana@mail.com" not in dump and "Marta" not in dump and "x.co" not in dump
+    assert r["confidence"] == "low"
+
+
+def test_storytelling_aligns_exits_with_words():
+    import analyze_storytelling as ast
+    pts = [{"ratio": i / 100, "audience_pct": 100 - i * 0.2} for i in range(101)]
+    pts[41]["audience_pct"] -= 6                    # a sharp exit at 40% of a 600 s video
+    for i in range(42, 101):
+        pts[i]["audience_pct"] -= 6
+    segs = [{"t": 235, "text": "ahora vamos a configurar el webhook"}, {"t": 10, "text": "hoy te enseño"}]
+    r = ast.cross(pts, segs, 600)
+    top = r["exits"][0]
+    assert top["moment"] == "4:06" and "webhook" in top["words"] and top["audience_lost_pts"] > 5
+    assert r["hook"]["audience_at_30s_pct"] < 100 and "hoy te enseño" in r["hook"]["opening_words"]
+
+
+def test_packaging_scores_only_what_it_measures_and_says_so():
+    import score_packaging as sp
+    import score_titles as st
+    rubric = st.cargar_rubrica()
+    same = sp.score("Pan sin gluten fácil", "Pan sin gluten fácil", [], [], rubric)
+    diff = sp.score("Pan sin gluten fácil", "Sin migas", [], [], rubric)
+    assert diff["dimensions"]["complementarity"]["score"] > same["dimensions"]["complementarity"]["score"]
+    assert same["open_dimensions"] == ["curiosity", "content_coherence"]
+    assert diff["coverage_pct"] <= 70, "open dimensions must never count as measured"
+    long_thumb = sp.complementarity("Pan fácil", "uno dos tres cuatro cinco seis")
+    assert long_thumb["score"] < 100 and "phone" in " ".join(long_thumb["reasons"])
+    assert sp.differentiation("pan sin gluten", ["pan sin gluten"])["score"] < 40
+
+
+def test_revive_gives_hypotheses_not_causes_and_skips_young_videos():
+    import revive
+    rows = [{"video_id": f"v{i}", "title": f"t{i}", "views": 1000, "averageViewPercentage": 40,
+             "subscribersGained": 10, "age_days": 200} for i in range(6)]
+    rows[0].update(averageViewPercentage=60, views=1000)            # holds people
+    rows[1].update(age_days=5)                                      # too young
+    rows[2].update(averageViewPercentage=20)                        # leaves early
+    ctr = {f"v{i}": {"ctr_pct": 5.0, "impressions": 10000} for i in range(6)}
+    ctr["v0"] = {"ctr_pct": 2.0, "impressions": 20000}
+    ctr["v2"] = {"ctr_pct": 9.0, "impressions": 10000}
+    r = revive.diagnose(rows, ctr)
+    by = {c["video_id"]: c for c in r["candidates"]}
+    assert "v1" not in by and r["videos_considered"] == 5
+    assert any("packaging" in h for h in by["v0"]["hypotheses"])
+    assert any("promise" in h for h in by["v2"]["hypotheses"])
+    assert revive.diagnose(rows, {})["ctr_rules_ran"] is False
+
+
+def test_goals_normalise_conversions_per_1000_views():
+    import tempfile
+    import goals
+    from lib import database as db
+    con = db.connect(Path(tempfile.mkdtemp()) / "g.db")
+    db.add_video_observations(con, [{"channel_key": "c", "video_id": "big", "views": 50000},
+                                    {"channel_key": "c", "video_id": "small", "views": 8000}])
+    db.add_conversion(con, "big", "newsletter", 20, "x")
+    db.add_conversion(con, "small", "newsletter", 150, "x")
+    rows = goals.report(con, "newsletter")
+    assert rows[0]["video_id"] == "small" and rows[0]["per_1k_views"] == 18.75
+    assert rows[1]["per_1k_views"] == 0.4
+    db.add_conversion(con, "ghost", "newsletter", 3)
+    assert goals.report(con)[-1]["per_1k_views"] is None, "unknown views is null, not 0"
+    url = goals.utm("https://x.com/a?b=1", "vid1", "newsletter")
+    assert "utm_campaign=vid1" in url and "b=1" in url
+
+
+def test_monitor_places_a_new_video_in_your_own_range():
+    import monitor as mo
+    from datetime import datetime, timezone
+    assert mo.verdict(1, 100, [50, 60, 70, 80])["verdict"] == "too_early"
+    assert mo.verdict(5, 100, [50, 60])["verdict"] is None, "two videos is not a range"
+    past = [1000, 1200, 1500, 2000]
+    assert mo.verdict(5, 400, past)["verdict"] == "below_range"
+    assert mo.verdict(5, 1300, past)["verdict"] == "within_range"
+    assert mo.verdict(5, 5000, past)["verdict"] == "above_range"
+    pub = datetime(2026, 12, 1, 15, 0, tzinfo=timezone.utc)
+    daily = [{"day": f"2026-12-0{d}", "views": 100} for d in range(1, 6)]
+    assert mo.cum_views(daily, pub, 3) == 300
+
+
+def test_demo_is_fictional_self_contained_and_leaves_real_data_alone():
+    import tempfile
+    import demo
+    from lib import database as db
+    out = Path(tempfile.mkdtemp()) / "demo"
+    before = db.DB_PATH.exists()
+    info = demo.build(out)
+    assert info["videos"] > 50 and (out / "board" / "index.json").exists()
+    assert json.loads((out / "board" / "index.json").read_text())["_fictional"] is True
+    con = db.connect(out / "youtube.db")
+    assert con.execute("SELECT COUNT(*) FROM video_observations").fetchone()[0] >= 2 * info["videos"]
+    assert db.DB_PATH.exists() == before, "the demo must not create the real database"
+    ids = {v["id"] for f in (out / "board" / "ch").glob("*.json") for v in json.loads(f.read_text())}
+    assert all(i.startswith("demo_") for i in ids), "demo IDs must not look like real ones"
+
+
+def test_setup_check_reports_without_writing():
+    import setup_check
+    rows = setup_check.check()
+    assert any(r["item"].startswith("package") for r in rows)
+    assert all({"item", "ok", "detail"} <= set(r) for r in rows)
 
 
 if __name__ == "__main__":

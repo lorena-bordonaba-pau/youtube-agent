@@ -17,13 +17,17 @@ Rules:
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from datetime import datetime
 from pathlib import Path
 
 from .contract import DATA_DIR
 
-DB_PATH = DATA_DIR / "history" / "youtube.db"
+# YT_AGENT_DB points the whole harness at another database (the demo uses it,
+# so fictional data can never mix with a real channel's).
+DEFAULT_DB_PATH = DATA_DIR / "history" / "youtube.db"
+DB_PATH = Path(os.environ.get("YT_AGENT_DB") or DEFAULT_DB_PATH)
 LEGACY_SNAPSHOTS = DATA_DIR / "history" / "snapshots.jsonl"
 LEGACY_OBSERVATIONS = DATA_DIR / "history" / "studio_ctr_observations.jsonl"
 
@@ -72,6 +76,18 @@ CREATE TABLE IF NOT EXISTS video_observations (
     own          INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS ix_vobs ON video_observations(video_id, observed_at);
+
+CREATE TABLE IF NOT EXISTS conversions (
+    id          INTEGER PRIMARY KEY,
+    recorded_at TEXT NOT NULL,
+    video_id    TEXT NOT NULL,
+    goal        TEXT NOT NULL,       -- newsletter, sales, leads, subs...
+    value       REAL NOT NULL,       -- how many (or how much money)
+    source      TEXT,                -- where the figure came from (GA4, Stripe, CRM...)
+    period_start TEXT,
+    period_end   TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_conv ON conversions(video_id, goal);
 """
 
 
@@ -88,7 +104,10 @@ def connect(path: Path | str | None = None) -> sqlite3.Connection:
     con.execute("INSERT OR IGNORE INTO meta VALUES ('schema_version', ?)",
                 (str(SCHEMA_VERSION),))
     con.commit()
-    import_legacy(con)
+    # Legacy flat files belong to the real channel: never pour them into the
+    # demo database or any other.
+    if p.resolve() == DEFAULT_DB_PATH.resolve():
+        import_legacy(con)
     return con
 
 
@@ -213,3 +232,28 @@ def view_growth(con, video_id: str) -> list[dict]:
                     "delta": None if prev is None else r["views"] - prev})
         prev = r["views"]
     return out
+
+
+# --- business goals --------------------------------------------------------
+
+def add_conversion(con, video_id: str, goal: str, value: float, source: str = "",
+                   period_start: str | None = None, period_end: str | None = None) -> None:
+    con.execute("INSERT INTO conversions (recorded_at, video_id, goal, value, source,"
+                " period_start, period_end) VALUES (?,?,?,?,?,?,?)",
+                (now(), video_id, goal, value, source or None, period_start, period_end))
+    con.commit()
+
+
+def conversions(con, goal: str | None = None) -> list[dict]:
+    q, a = "SELECT * FROM conversions", []
+    if goal:
+        q += " WHERE goal=?"
+        a.append(goal)
+    return [dict(r) for r in con.execute(q + " ORDER BY id", a)]
+
+
+def latest_views(con, video_id: str) -> int | None:
+    """Last views reading we hold for a video, from any source we track."""
+    r = con.execute("SELECT views FROM video_observations WHERE video_id=?"
+                    " ORDER BY observed_at DESC, id DESC LIMIT 1", (video_id,)).fetchone()
+    return r["views"] if r else None

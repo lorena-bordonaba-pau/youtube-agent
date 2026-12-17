@@ -6,6 +6,8 @@ Consolidates the helpers that tend to get copy-pasted across files
 from __future__ import annotations
 
 import json
+import os
+from pathlib import Path
 import re
 from datetime import datetime, timedelta, timezone
 
@@ -205,7 +207,9 @@ def search(query: str, max_results: int = 10, order: str = "viewCount",
 # --- Configuration ---------------------------------------------------------
 
 def load_config() -> dict:
-    path = CONFIG_DIR / "config.json"
+    # YT_AGENT_CONFIG lets the demo run with its own (fictional) config.
+    path = Path(os.environ["YT_AGENT_CONFIG"]) if os.environ.get("YT_AGENT_CONFIG") \
+        else CONFIG_DIR / "config.json"
     if not path.exists():
         raise ToolError(f"Missing {path}", EXIT_NO_DATA)
     with open(path, encoding="utf-8") as f:

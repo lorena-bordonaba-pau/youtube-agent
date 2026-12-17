@@ -82,3 +82,26 @@ words without checking it in the video.
   not in the prompt.
 - **A daily quota of 10,000 units**, shared with anything else using the same
   Google Cloud project.
+
+## Limits of the newer analysis tools
+
+- **`trend_radar` needs history.** Growth is measured between readings of the
+  same videos; the board must have been synced at least twice, days apart. Its
+  `opportunity` is our own ranking, not a forecast.
+- **`market_gaps` is lexical.** It matches titles by regex, not by meaning, and
+  no embedding model runs in this harness. It misses ideas phrased with other
+  words, and only covers the channels on your board.
+- **`audience_insights` sorts comments with word patterns** (Spanish and
+  English). Sarcasm is invisible, one person can be counted several times, and
+  comments are fetched by relevance, not at random.
+- **`analyze_storytelling` shows what was said, not why people left**, and
+  cannot see what was on screen.
+- **`score_packaging` measures 70 % of its own rubric at most**, and the weights
+  are an initial hypothesis until validated against Studio CTR.
+- **`monitor review` compares with your own previous videos only.** With fewer
+  than 4 comparable videos it gives no verdict. YouTube Analytics data can lag
+  about two days.
+- **`goals` does not connect to GA4, Stripe, newsletters or a CRM.** You supply
+  the numbers; UTM attribution misses anyone who returns without the link.
+- **Nothing runs on its own.** Scheduled monitoring is described in
+  `docs/automation.md` and has to be set up by you.

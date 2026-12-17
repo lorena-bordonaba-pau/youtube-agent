@@ -51,6 +51,22 @@ Require OAuth. Private data for the authorised channel.
 | `yt_thumbnails` | Download thumbnails + pixel metrics | `python3 tools/yt_thumbnails.py --video ID` | `derived` | low |
 | `yt_transcript` | Transcript (captions, or Whisper) | `python3 tools/yt_transcript.py --video ID [--plain]` | `youtube_api` / `derived` | none |
 
+## History, trends and learning loop
+
+All of these read or write the local SQLite history (`data/history/youtube.db`) or
+the competitor board's files. None of them is a forecast.
+
+| Tool | What it does | Command | `source` | Quota |
+|---|---|---|---|---|
+| `trend_radar` | Which topics are GROWING among tracked channels: views gained between readings, acceleration, new videos per month, room in your language. Needs the board synced twice; <3 channels is flagged, not scored | `python3 tools/trend_radar.py --topic "Name::regex" [--topic ...] [--days 45]` | `heuristic` | none |
+| `market_gaps` | What works abroad and has little or no supply in your language. LEXICAL regex match, not semantic | `python3 tools/market_gaps.py --concept "Name::regex_in_both_languages" [--min-ratio 2]` | `heuristic` | none |
+| `audience_insights` | Comments sorted into questions, requests, objections, buying signals, level and tools mentioned. No identities kept | `python3 tools/audience_insights.py --video ID \| --recent N \| --from-file f.json [--tools "A,B"]` | `heuristic` | low (1/page) |
+| `analyze_storytelling` | Retention curve aligned with the transcript: concentrated exits and rewatch peaks with the words at that second, and the first 30 s | `python3 tools/analyze_storytelling.py --video ID` | `derived` | low |
+| `score_packaging` | Title + thumbnail text as a pair: promise, complementarity, differentiation, relevance measured (70 % of the weight); curiosity and coherence left to judgement. Weights are an initial hypothesis | `python3 tools/score_packaging.py --title T --thumb-text X [--pillar-terms a,b]` | `heuristic` | none |
+| `revive` | Published videos to re-examine, with hypotheses from your own medians (CTR rules need a Studio CSV) | `python3 tools/revive.py [--days 90]` | `derived` | low |
+| `monitor` | `snapshot` stores a reading of your latest videos; `review` places a new video in YOUR range at the same age | `python3 tools/monitor.py snapshot \| review --video ID` | `youtube_api` / `derived` | low |
+| `goals` | Conversions (newsletter, sales, leads) per video and per 1,000 views, and UTM links. You bring the numbers | `python3 tools/goals.py record --video ID --goal G --value N \| report \| utm --video ID --url U` | `config` / `derived` | none |
+
 ## Own heuristics
 
 **Nothing here is measured data.** When citing any output from this section you
@@ -130,6 +146,8 @@ field is filled in by hand.
 
 | Tool | What it does | Command |
 |---|---|---|
+| `demo` | Generates a FICTIONAL channel under `data/demo/` (own database and config via `YT_AGENT_DB` / `YT_AGENT_CONFIG`) so everything can be tried with no credentials | `python3 tools/demo.py` |
+| `setup_check` | First-run check: dependencies, config, credentials, optional tools. `--language/--region` write those two values | `python3 tools/setup_check.py [--language es --region es]` |
 | `init` | Harness status (run by the start-up hook) | `python3 tools/init.py` |
 | `auth_setup` | Re-authorise with Google. **Opens a browser** | `python3 tools/auth_setup.py` |
 | `ingest_studio_csv` | Ingests CTR and impressions from the Studio CSV (Spanish and English number formats). Reports the simple AND the impression-weighted CTR; appends every import to the `studio_observations` table | `python3 tools/ingest_studio_csv.py --csv path.csv [--channel-id UC… --period-start D --period-end D --note "thumbnail v2"]` |

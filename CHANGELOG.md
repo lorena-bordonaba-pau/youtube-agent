@@ -39,6 +39,20 @@ Format based on [Keep a Changelog](https://keepachangelog.com/1.1.0/).
   used to count as foreign). floor / ceiling are documented as p25 / p90, not bounds.
 
 ### Added
+- **Roadmap tools.** `trend_radar` (growth between readings), `market_gaps`
+  (strong abroad, thin at home; lexical, not semantic), `audience_insights`
+  (comments, anonymised), `analyze_storytelling` (retention x transcript),
+  `score_packaging` (title + thumbnail as a pair, 70 % measured at most),
+  `revive` (hypotheses from your own medians), `monitor` (readings, and a new
+  video placed in your own range at the same age), `goals` (conversions per
+  1,000 views and UTM links).
+- **`demo`** (a fictional channel with its own database and config, selected
+  through `YT_AGENT_DB` / `YT_AGENT_CONFIG`, never touching real data) and
+  **`setup_check`** (first-run readiness check).
+- **Commands** `/opportunities`, `/packaging`, `/storytelling`, `/revive`,
+  `/learnings`; skills `storytelling`, `revive`, `learnings`.
+- `memory/learnings/` with an evidence-carrying format, `AGENTS.md` for other
+  agents, `docs/automation.md` for scheduled runs.
 - **SQLite history** (`tools/lib/database.py`, `data/history/youtube.db`,
   git-ignored). Append-only tables for channel snapshots, Studio observations
   and a time series of competitor videos. `yt_report` and `ingest_studio_csv`

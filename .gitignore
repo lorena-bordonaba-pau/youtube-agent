@@ -45,3 +45,6 @@ venv/
 
 # --- macOS ---
 .DS_Store
+
+# Fictional demo data (tools/demo.py)
+data/demo/
