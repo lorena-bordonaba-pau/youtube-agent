@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Full channel report, plus a snapshot appended to the history.
 
-Every run appends a line to data/history/snapshots.jsonl, which is what
+Every run appends a row to the snapshots table of data/history/youtube.db, which is what
 makes comparing across dates possible. Without that history, "is it going up?"
 has no answer the tools can give.
 
@@ -14,40 +14,23 @@ from datetime import datetime
 from pathlib import Path
 
 from lib import base  # noqa: F401
-from lib import cache, performance, yt_data
+from lib import cache, database, performance, yt_data
 from lib import yt_analytics as ya
 from lib.contract import DATA_DIR, SOURCE_API, emit, main, parser, envelope
 from yt_traffic import LABELS
 
 TOOL = "yt_report"
-SNAPSHOTS = DATA_DIR / "history" / "snapshots.jsonl"
 
 
-def _snapshots() -> list[dict]:
-    if not SNAPSHOTS.exists():
-        return []
-    out = []
-    for l in SNAPSHOTS.read_text(encoding="utf-8").splitlines():
-        if l.strip():
-            try:
-                out.append(json.loads(l))
-            except json.JSONDecodeError:
-                continue
-    return out
-
-
-def snapshot_previo(channel_id: str, days: int, top_days: int) -> tuple[dict | None, int]:
+def snapshot_previo(channel_id: str, days: int, top_days: int,
+                    con=None) -> tuple[dict | None, int]:
     """Latest snapshot comparable with this run, and how many were skipped.
 
     Comparable = same channel_id, same window_days and same top_days. Old
     snapshots written before those fields existed are skipped, not guessed at.
     """
-    todos = _snapshots()
-    comparables = [s for s in todos
-                   if s.get("channel_id") == channel_id
-                   and s.get("window_days") == days
-                   and s.get("top_days") == top_days]
-    return (comparables[-1] if comparables else None), len(todos) - len(comparables)
+    con = con or database.connect()
+    return database.last_comparable_snapshot(con, channel_id, days, top_days)
 
 
 def run():
@@ -147,9 +130,7 @@ def run():
                     "taken_at": datetime.now().isoformat(timespec="seconds"),
                     "period_end": datetime.now().strftime("%Y-%m-%d")})
     if not args.no_snapshot:
-        SNAPSHOTS.parent.mkdir(parents=True, exist_ok=True)
-        with open(SNAPSHOTS, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(summary, ensure_ascii=False) + "\n")
+        database.add_snapshot(database.connect(), summary)
 
     env = envelope(TOOL, SOURCE_API, {
         "summary": summary,

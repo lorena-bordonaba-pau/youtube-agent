@@ -132,7 +132,8 @@ field is filled in by hand.
 |---|---|---|
 | `init` | Harness status (run by the start-up hook) | `python3 tools/init.py` |
 | `auth_setup` | Re-authorise with Google. **Opens a browser** | `python3 tools/auth_setup.py` |
-| `ingest_studio_csv` | Ingests CTR and impressions from the Studio CSV (Spanish and English number formats). Reports the simple AND the impression-weighted CTR; appends every import to `studio_ctr_observations.jsonl` | `python3 tools/ingest_studio_csv.py --csv path.csv [--channel-id UC… --period-start D --period-end D --note "thumbnail v2"]` |
+| `ingest_studio_csv` | Ingests CTR and impressions from the Studio CSV (Spanish and English number formats). Reports the simple AND the impression-weighted CTR; appends every import to the `studio_observations` table | `python3 tools/ingest_studio_csv.py --csv path.csv [--channel-id UC… --period-start D --period-end D --note "thumbnail v2"]` |
+| `history` | Reads the local SQLite history (`data/history/youtube.db`): channel snapshots, every Studio import of a video (before/after a thumbnail change), and competitor video growth between board syncs. Read-only, no quota | `python3 tools/history.py snapshots [--channel-id UC…] \| ctr --video ID \| growth --video ID \| info` |
 | `experiments` | Experiment log: register a hypothesis before publishing, record actuals at 24h/7d/28d, then `summary` gives the recommendation hit rate and forecast error. Not a causal test | `python3 tools/experiments.py add --topic T --hypothesis H --baseline-views N [--expect-views-7d N] \| measure EXP-001 --window 7d --views N \| list \| summary` |
 | `yt_channels_list` | Lists the configured channels; adds or removes one **after the creator says yes** | `python3 tools/yt_channels_list.py [--list competitors] [--add ID --to LIST --name N --notes W \| --remove ID]` |
 

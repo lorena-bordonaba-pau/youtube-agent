@@ -517,7 +517,7 @@ def test_studio_import_keeps_history_and_missing_is_not_zero():
     import ingest_studio_csv as ing
     assert ing.num("5,3", "pct") == 5.3 and ing.num("", "pct") is None
     src = (TOOLS / "ingest_studio_csv.py").read_text(encoding="utf-8")
-    assert "studio_ctr_observations.jsonl" in src and 'open(OBSERVACIONES, "a"' in src, \
+    assert "add_studio_observations" in src, \
         "imports must append observations, not only overwrite per video"
 
 
@@ -548,24 +548,63 @@ def test_every_tool_defines_an_outlier_the_same_way():
         (TOOLS / "yt_outliers_channels.py").read_text(encoding="utf-8").split("mean = ")[0]
 
 
-def test_snapshots_only_compare_same_channel_and_windows(tmp_path=None):
+def test_snapshots_only_compare_same_channel_and_windows():
     """A 90-day report against a 28-day one is not a drop, and another
     channel's snapshot is not a baseline."""
     import tempfile
-    import yt_report as yr
-    d = Path(tempfile.mkdtemp())
-    yr.SNAPSHOTS = d / "snapshots.jsonl"
+    from lib import database as db
+    con = db.connect(Path(tempfile.mkdtemp()) / "t.db")
     rows = [
         {"date": "2026-11-01", "channel_id": "UC_A", "window_days": 90, "top_days": 90, "views": 900},
         {"date": "2026-11-10", "channel_id": "UC_B", "window_days": 28, "top_days": 90, "views": 5},
         {"date": "2026-11-15", "window_days": 28, "views": 7},          # legacy: no channel
         {"date": "2026-11-20", "channel_id": "UC_A", "window_days": 28, "top_days": 90, "views": 300},
     ]
-    yr.SNAPSHOTS.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
-    prev, skipped = yr.snapshot_previo("UC_A", 28, 90)
+    for r in rows:
+        db.add_snapshot(con, {**r, "taken_at": r["date"] + "T10:00:00"})
+    prev, skipped = db.last_comparable_snapshot(con, "UC_A", 28, 90)
     assert prev["date"] == "2026-11-20" and skipped == 3
-    assert yr.snapshot_previo("UC_A", 7, 90)[0] is None
-    assert yr.snapshot_previo("UC_C", 28, 90)[0] is None
+    assert db.last_comparable_snapshot(con, "UC_A", 7, 90)[0] is None
+    assert db.last_comparable_snapshot(con, "UC_C", 28, 90)[0] is None
+
+
+def test_history_is_append_only_and_answers_before_after():
+    """Two imports of the same video are two rows, not one overwritten."""
+    import tempfile
+    from lib import database as db
+    con = db.connect(Path(tempfile.mkdtemp()) / "t.db")
+    db.add_studio_observations(con, [
+        {"video_id": "v1", "ctr_pct": 3.0, "impressions": 1000, "period_end": "2026-10-31",
+         "content_version": "thumbnail v1"},
+        {"video_id": "v1", "ctr_pct": 0.0, "impressions": 10, "period_end": "2026-11-30",
+         "content_version": "thumbnail v2"},
+        {"video_id": "v1", "ctr_pct": None, "period_end": "2026-12-31"}])
+    h = db.ctr_history(con, "v1")
+    assert [r["content_version"] for r in h] == ["thumbnail v1", "thumbnail v2", None]
+    assert h[1]["ctr_pct"] == 0.0 and h[2]["ctr_pct"] is None, "0 and missing must stay distinct"
+    db.add_video_observations(con, [{"channel_key": "c", "video_id": "v9", "views": 100}], "2026-12-01T00:00:00")
+    db.add_video_observations(con, [{"channel_key": "c", "video_id": "v9", "views": 340}], "2026-12-08T00:00:00")
+    g = db.view_growth(con, "v9")
+    assert [x["delta"] for x in g] == [None, 240]
+
+
+def test_legacy_flat_files_are_imported_once_and_left_in_place():
+    import tempfile
+    from lib import database as db
+    d = Path(tempfile.mkdtemp())
+    snap, obs = d / "snapshots.jsonl", d / "obs.jsonl"
+    snap.write_text(json.dumps({"date": "2026-10-01", "subs": 5, "views": 9, "window_days": 28}) + "\n")
+    obs.write_text(json.dumps({"video_id": "v", "ctr_pct": 4.0}) + "\n")
+    old = (db.LEGACY_SNAPSHOTS, db.LEGACY_OBSERVATIONS)
+    db.LEGACY_SNAPSHOTS, db.LEGACY_OBSERVATIONS = snap, obs
+    try:
+        db.connect(d / "t.db")
+        con = db.connect(d / "t.db")            # second open must not import again
+        assert con.execute("SELECT COUNT(*) FROM snapshots").fetchone()[0] == 1
+        assert con.execute("SELECT COUNT(*) FROM studio_observations").fetchone()[0] == 1
+    finally:
+        db.LEGACY_SNAPSHOTS, db.LEGACY_OBSERVATIONS = old
+    assert snap.exists() and obs.exists(), "legacy data must not be deleted"
 
 
 def test_report_cache_is_keyed_by_channel_and_reports_hits():

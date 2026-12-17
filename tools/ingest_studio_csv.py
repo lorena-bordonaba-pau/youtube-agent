@@ -14,17 +14,17 @@ from datetime import datetime
 from pathlib import Path
 
 from lib import base  # noqa: F401
-from lib import performance
+from lib import database, performance
 from lib.contract import (DATA_DIR, EXIT_NO_DATA, SOURCE_API, ToolError, emit,
                           main, parser, envelope)
 
 TOOL = "ingest_studio_csv"
 DESTINO = DATA_DIR / "history" / "studio_ctr.json"
-# Append-only: one line per video per import. `studio_ctr.json` keeps only the
-# latest value per video (what the rubric validation reads); this file keeps
-# every observation, so "what happened after I changed the thumbnail?" can be
-# answered by comparing two periods of the same video.
-OBSERVACIONES = DATA_DIR / "history" / "studio_ctr_observations.jsonl"
+# Every import is also appended to the studio_observations table of
+# data/history/youtube.db; `studio_ctr.json` keeps only the latest value per
+# video (what the rubric validation reads). The table keeps every observation,
+# so "what happened after I changed the thumbnail?" can be answered by
+# comparing two periods of the same video (`history.py ctr --video ID`).
 
 # Studio exports its headers in the account language, so each field lists the
 # spellings we have seen. Add yours if your export is in another language:
@@ -133,14 +133,11 @@ def run():
         {"origin": str(path), "videos": ordenados}, ensure_ascii=False, indent=2),
         encoding="utf-8")
 
-    with open(OBSERVACIONES, "a", encoding="utf-8") as fh:
-        for r in registros:
-            fh.write(json.dumps({
-                "imported_at": ahora, "channel_id": args.channel_id or None,
-                "period_start": args.period_start or None,
-                "period_end": args.period_end or None,
-                "content_version": args.note or None, **r,
-            }, ensure_ascii=False) + "\n")
+    database.add_studio_observations(database.connect(), [
+        {"imported_at": ahora, "channel_id": args.channel_id or None,
+         "period_start": args.period_start or None,
+         "period_end": args.period_end or None,
+         "content_version": args.note or None, **r} for r in registros])
 
     resumen = performance.ctr_summary(registros)
     conocidos = [r for r in ordenados if r["ctr_pct"] is not None]
@@ -151,7 +148,7 @@ def run():
         "best": conocidos[0] if conocidos else None,
         "worst": conocidos[-1] if conocidos else None,
         "saved_to": str(DESTINO),
-        "observations_appended_to": str(OBSERVACIONES),
+        "observations_appended_to": str(database.DB_PATH) + " (studio_observations)",
     }, {"csv": str(path), "channel_id": args.channel_id or None,
         "period": [args.period_start or None, args.period_end or None]},
         False, notes=[
@@ -166,7 +163,7 @@ def run():
         "Numbers are parsed in both Spanish (5,3 / 1.234) and English formats.",
         "`running_total` and `best`/`worst` merge exports of different periods "
         "(latest value per video wins). For before/after comparisons use "
-        "`studio_ctr_observations.jsonl`, which keeps every import.",
+        "the `studio_observations` table (`history.py ctr --video ID`), which keeps every import.",
         "With this you can now check score_titles.py against real CTR and "
         "set `validated_against_ctr: true` in the rubric.",
     ])

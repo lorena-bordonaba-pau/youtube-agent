@@ -23,7 +23,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/1.1.0/).
   The output now reports the simple mean and the impression-weighted CTR under
   separate names.
 - **`ingest_studio_csv`: history was overwritten.** Every import also appends
-  to `data/history/studio_ctr_observations.jsonl` with period, channel and a
+  to the `studio_observations` table with period, channel and a
   content-version note. `studio_ctr.json` keeps the latest value per video.
 - **`yt_outliers_channels` used the mean, `competitor_board` the median.** Both
   now use the median through the new `lib/performance.py`. The freshness
@@ -39,6 +39,14 @@ Format based on [Keep a Changelog](https://keepachangelog.com/1.1.0/).
   used to count as foreign). floor / ceiling are documented as p25 / p90, not bounds.
 
 ### Added
+- **SQLite history** (`tools/lib/database.py`, `data/history/youtube.db`,
+  git-ignored). Append-only tables for channel snapshots, Studio observations
+  and a time series of competitor videos. `yt_report` and `ingest_studio_csv`
+  write to it; `competitor_board` now stores one reading of every video per
+  sync (growth needs two readings, and the page's files are replaced each
+  time). `init.py` reads the last snapshot from it. Existing `snapshots.jsonl`
+  and `studio_ctr_observations.jsonl` are imported once and left on disk.
+- `tools/history.py`: read-only queries over that history.
 - `tools/lib/performance.py`: one definition of baseline, relative
   performance, percentiles, concentration, CTR aggregation, confidence and
   locale-aware number parsing.

@@ -16,7 +16,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from lib import auth, performance, yt_data
+from lib import auth, database, performance, yt_data
 from lib.contract import (DATA_DIR, EXIT_NO_DATA, SOURCE_DERIVED, ToolError,
                           emit, envelope, main, parser)
 
@@ -234,6 +234,14 @@ def run():
         mine = [v for v in videos if v["ch"] == ch["key"]]
         (out / "ch" / f"{ch['key']}.json").write_text(json.dumps(mine, ensure_ascii=False))
         written.add(ch["key"])
+    # Keep a reading of every video on every sync. The page's files are replaced
+    # each time, so without this a video's growth between two syncs is lost,
+    # and growth is what separates "taking off" from "already took off".
+    by_ch = {c["key"]: c for c in channels}
+    database.add_video_observations(database.connect(), [
+        {"channel_key": v["ch"], "video_id": v["id"], "title": v["title"],
+         "published_at": v["published_at"], "views": v["views"],
+         "own": by_ch.get(v["ch"], {}).get("own", False)} for v in videos])
     (out / "index.json").write_text(json.dumps({
         "generated_at": _now().isoformat(timespec="seconds"),
         "source": SOURCE_DERIVED,

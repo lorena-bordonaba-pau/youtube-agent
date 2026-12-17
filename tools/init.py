@@ -16,7 +16,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from lib import auth, cache  # noqa: E402
+from lib import auth, cache, database  # noqa: E402
 from lib.contract import (BASE_DIR, CONFIG_DIR, DATA_DIR,  # noqa: E402
                           MEMORY_DIR)
 
@@ -27,7 +27,6 @@ PRIORITY_CONFIG = 2
 PRIORITY_NEEDS_CREDENTIALS = 3
 PRIORITY_OPTIONAL = 4
 
-SNAPSHOTS = DATA_DIR / "history" / "snapshots.jsonl"
 
 
 def dias_desde(date: str) -> int | None:
@@ -51,17 +50,21 @@ def main() -> None:
         lines.append(f"Credentials: could not verify ({e})")
 
     # Last channel snapshot
-    if SNAPSHOTS.exists():
+    # (a fresh clone has no database yet: do not create one just to look)
+    last, n_snaps = None, 0
+    if database.DB_PATH.exists() or database.LEGACY_SNAPSHOTS.exists():
         try:
-            rows = [l for l in SNAPSHOTS.read_text(encoding="utf-8").splitlines()
-                     if l.strip()]
-            last = json.loads(rows[-1])
+            last, n_snaps = database.latest_snapshot(database.connect())
+        except Exception as e:  # noqa: BLE001
+            lines.append(f"Last snapshot: unreadable ({e})")
+    if last:
+        try:
             d = dias_desde(last["date"])
             freshness = "today" if d == 0 else f"{d} days ago"
             lines.append(
                 f"Last snapshot: {last['date']} ({freshness}) — "
                 f"{last['subs']} subs, {last['views']} views/"
-                f"{last['window_days']}d · {len(rows)} snapshots in total")
+                f"{last['window_days']}d · {n_snaps} snapshots in total")
             if d is not None and d > 14:
                 warnings.append((PRIORITY_NEEDS_CREDENTIALS,
                                  "Channel data is more than 2 weeks old: run "
