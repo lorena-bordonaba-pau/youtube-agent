@@ -8,7 +8,7 @@ landed. Then it projects that multiplier onto YOUR channel's median to give a
 floor, an expected and a ceiling. No API calls: run competitor_board.py first.
 """
 from lib import base  # noqa: F401
-from lib import yt_data
+from lib import performance, yt_data
 import json
 import re
 import statistics
@@ -38,22 +38,35 @@ _WORDS = {
 }
 
 
-def is_home(title: str, language: str | None) -> bool:
-    """Is this title in the creator's language? English is the fallback market:
-    for an English channel, or a language not listed, everything is home."""
+# English function words, to tell "clearly English" from "no signal at all".
+_EN = (r"\b(the|to|how|with|my|i|you|your|is|are|and|for|of|in|this|that|what|"
+       r"why|from|on|it|new|just|will|can|best|vs|using|build|built|made)\b")
+
+
+def language_of(title: str, language: str | None) -> str:
+    """"home", "foreign" or "unknown" for a title, relative to the creator's language.
+
+    Only claims "foreign" on positive evidence of English; a title with no
+    function words at either side ("Agentes IA: tutorial completo") is
+    "unknown", not foreign. English channels and languages not listed have no
+    split: everything is home.
+    """
     pattern = _WORDS.get((language or "en")[:2])
     if pattern is None:
-        return True
-    return len(re.findall(pattern, title, re.I)) >= 2
+        return "home"
+    native = len(re.findall(pattern, title, re.I))
+    english = len(re.findall(_EN, title, re.I))
+    if native >= 2 or native > english:
+        return "home"
+    if english >= 2 and english > native:
+        return "foreign"
+    return "unknown"
 
 
-def _pct(values: list[float], q: float) -> float:
-    if not values:
-        return 0
-    s = sorted(values)
-    k = (len(s) - 1) * q
-    lo, hi = int(k), min(int(k) + 1, len(s) - 1)
-    return s[lo] + (s[hi] - s[lo]) * (k - lo)
+def is_home(title: str, language: str | None) -> bool:
+    """Back-compat boolean: only a clearly foreign title is not home. Unknown
+    titles are treated as home here; `measure` reports them separately."""
+    return language_of(title, language) != "foreign"
 
 
 def matches(title: str, pattern: str) -> bool:
@@ -61,21 +74,64 @@ def matches(title: str, pattern: str) -> bool:
     return all(re.search(p.strip(), title, re.I) for p in pattern.split("&&"))
 
 
+# A video younger than this has not finished moving: its ratio is not final.
+MIN_AGE_DAYS = 14
+# Fewer independent channels than this and the "market" is one creator's habit.
+MIN_CHANNELS = 3
+MIN_VIDEOS = 5
+
+
+def _age_days(v: dict) -> int | None:
+    from datetime import datetime, timezone
+    try:
+        pub = datetime.fromisoformat(v["published_at"].replace("Z", "+00:00"))
+    except (KeyError, ValueError, AttributeError):
+        return None
+    return (datetime.now(timezone.utc) - pub).days
+
+
 def measure(videos: list[dict], pattern: str, own_median: float,
             market_factor: float, own_videos: list[dict] | None = None,
-            language: str | None = "es") -> dict:
+            language: str | None = "es", min_age_days: int = MIN_AGE_DAYS) -> dict:
     hits = [v for v in videos if matches(v["title"], pattern)]
-    ratios = [v["ratio"] for v in hits if v.get("ratio")]
-    home = [v for v in hits if is_home(v["title"], language)]
-    foreign = [v for v in hits if not is_home(v["title"], language)]
+    langs = {id(v): language_of(v["title"], language) for v in hits}
+    home = [v for v in hits if langs[id(v)] == "home"]
+    foreign = [v for v in hits if langs[id(v)] == "foreign"]
+    unknown = [v for v in hits if langs[id(v)] == "unknown"]
     home_views = sum(v["views"] for v in home)
     foreign_views = sum(v["views"] for v in foreign)
+
+    # Videos still maturing are left out of the ratio stats (a 3-day-old video
+    # sits below its final ratio). Videos with no date are kept.
+    def mature(v):
+        a = _age_days(v)
+        return a is None or a >= min_age_days
+    rated = [v for v in hits if v.get("ratio") and mature(v)]
+    immature = sum(1 for v in hits if v.get("ratio") and not mature(v))
+    ratios = [v["ratio"] for v in rated]
+    # Prefer the creator's own market; fall back to everything, saying so.
+    basis_vids = [v for v in rated if langs[id(v)] == "home"]
+    basis = "home_language"
+    if len({v["ch"] for v in basis_vids}) < MIN_CHANNELS or len(basis_vids) < MIN_VIDEOS:
+        basis_vids, basis = rated, "all_languages"
+    # Each channel weighs the same however much it uploads.
+    per_ch: dict[str, int] = {}
+    for v in basis_vids:
+        per_ch[v["ch"]] = per_ch.get(v["ch"], 0) + 1
+    b_ratios = [v["ratio"] for v in basis_vids]
+    b_weights = [1 / per_ch[v["ch"]] for v in basis_vids]
+    n_ch = len(per_ch)
+
     out = {
         "videos": len(hits),
         "channels": len({v["ch"] for v in hits}),
         "videos_home": len(home),
-        # TAM proxy: what the topic moved in 6 months, foreign views scaled
-        # down to the creator's market.
+        "videos_foreign": len(foreign),
+        "videos_language_unknown": len(unknown),
+        "videos_immature_excluded": immature,
+        # TAM proxy: what the topic moved in 6 months. Foreign views scaled
+        # down to the creator's market; titles with no language signal are
+        # left out rather than guessed (see videos_language_unknown).
         "tam_views_6m": int(home_views + foreign_views / market_factor),
         "views_home_6m": home_views,
         "views_foreign_6m": foreign_views,
@@ -94,14 +150,26 @@ def measure(videos: list[dict], pattern: str, own_median: float,
         "best": max(({"title": v["title"], "video_id": v["id"], "views": v["views"]}
                      for v in mine), key=lambda x: x["views"], default=None),
     }
-    if len(ratios) >= 5 and own_median:
+    if len(b_ratios) >= MIN_VIDEOS and n_ch >= MIN_CHANNELS and own_median:
+        wm = performance.weighted_percentile(b_ratios, b_weights, 0.5)
         out["expected"] = {
-            "floor": int(own_median * _pct(ratios, 0.25)),
-            "mid": int(own_median * statistics.median(ratios)),
-            "ceiling": int(own_median * _pct(ratios, 0.9)),
+            # p25 / p90 of the channel-weighted ratios. NOT hard bounds: a
+            # single video can land outside them.
+            "floor": int(own_median * performance.weighted_percentile(
+                b_ratios, b_weights, 0.25)),
+            "mid": int(own_median * wm),
+            "ceiling": int(own_median * performance.weighted_percentile(
+                b_ratios, b_weights, 0.9)),
+            "ratio_basis": basis,
+            "videos_used": len(b_ratios),
+            "channels_used": n_ch,
+            "confidence": performance.confidence(len(b_ratios), n_ch, MIN_VIDEOS),
         }
     else:
         out["expected"] = None
+        out["expected_blocked_by"] = (
+            f"needs >= {MIN_VIDEOS} mature videos from >= {MIN_CHANNELS} "
+            f"independent channels; has {len(b_ratios)} from {n_ch}")
     return out
 
 
@@ -153,10 +221,22 @@ def run():
         "channels, foreign-language views divided by the market factor. A proxy "
         "of market size within the channels you track, not of all YouTube.",
         "`expected` = your channel's median × the topic's 25th / 50th / 90th "
-        "percentile ratio. It assumes your channel responds to the topic like the "
-        "average tracked channel: an ESTIMATE, not a prediction. Declare it so.",
-        "The language split is a heuristic on the title's words.",
-        "Fewer than 5 videos on the topic: no projection (not enough to say).",
+        "percentile ratio, each channel weighted equally (a channel that uploads "
+        "daily does not outvote one that uploaded once). `floor` / `ceiling` are "
+        "p25 / p90, NOT bounds: a video can land outside them. It assumes your "
+        "channel responds to the topic like the average tracked channel: an "
+        "ESTIMATE, not a prediction. Declare it so.",
+        f"No projection with fewer than {MIN_VIDEOS} mature videos from "
+        f"{MIN_CHANNELS} independent channels. Videos under {MIN_AGE_DAYS} days "
+        "old are left out of the ratios (they have not finished moving).",
+        "`expected.ratio_basis` says whether the ratios come from titles in your "
+        "language or, when those are too few, from all languages. In the second "
+        "case the confidence is only as good as the cross-language assumption.",
+        "The language split is a heuristic on the title's words. A title with "
+        "no clear signal is `videos_language_unknown`, never assumed foreign.",
+        "`market_factor` only scales the TAM proxy. The ratios are each "
+        "channel against its OWN median, so they are already size-neutral; the "
+        "factor is deliberately not applied to them.",
         "`own` = your videos on the topic in the same window. When you have them, "
         "they beat the market projection: quote both.",
     ])
@@ -170,7 +250,7 @@ def run():
                          "channels": t["channels"], "home": t["videos_home"],
                          "tam_views_6m": t["tam_views_6m"],
                          "median_ratio": t["median_ratio"], "share_2x": t["share_2x"],
-                         "floor": x.get("floor"), "mid": x.get("mid"),
+                         "conf": x.get("confidence"), "floor": x.get("floor"), "mid": x.get("mid"),
                          "ceiling": x.get("ceiling"), "own_n": t["own"]["videos"],
                          "own_median": t["own"]["median_views"]})
         return "\n".join([base.md_header(e),

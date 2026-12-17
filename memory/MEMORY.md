@@ -24,6 +24,7 @@ data, not by filling in templates in one sitting.
 ## What has been learned
 
 - [History and outcomes](conversation_journal.md) — **not populated**
+- [Learnings](learnings/README.md) — validated lessons, each with its evidence and status. Empty on a fresh install
 - [SOP](sop/README.md) — how the distilled procedures get generated
 
 ## How this grows

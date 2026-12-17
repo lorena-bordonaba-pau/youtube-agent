@@ -10,15 +10,21 @@ How to export it:
 """
 import csv
 import json
-import re
+from datetime import datetime
 from pathlib import Path
 
 from lib import base  # noqa: F401
+from lib import database, performance
 from lib.contract import (DATA_DIR, EXIT_NO_DATA, SOURCE_API, ToolError, emit,
                           main, parser, envelope)
 
 TOOL = "ingest_studio_csv"
 DESTINO = DATA_DIR / "history" / "studio_ctr.json"
+# Every import is also appended to the studio_observations table of
+# data/history/youtube.db; `studio_ctr.json` keeps only the latest value per
+# video (what the rubric validation reads). The table keeps every observation,
+# so "what happened after I changed the thumbnail?" can be answered by
+# comparing two periods of the same video (`history.py ctr --video ID`).
 
 # Studio exports its headers in the account language, so each field lists the
 # spellings we have seen. Add yours if your export is in another language:
@@ -48,19 +54,29 @@ def find_column(fields: list[str], key: str) -> str | None:
     return None
 
 
-def num(v: str) -> float:
-    if v is None:
-        return 0.0
-    v = re.sub(r"[^\d,.\-]", "", str(v)).replace(",", ".")
-    try:
-        return float(v)
-    except ValueError:
-        return 0.0
+def num(v, kind: str = "float") -> float | None:
+    """Locale-aware parse; None when the cell is empty or not a number.
+
+    Kept as a thin wrapper so callers read naturally; the rules live in
+    lib/performance.parse_number (and are tested there).
+    """
+    return performance.parse_number(v, kind)
+
+
+def _int(v: float | None) -> int | None:
+    return None if v is None else int(round(v))
 
 
 def run():
     p = parser(__doc__)
     p.add_argument("--csv", required=True, help="path to the CSV exported from Studio")
+    p.add_argument("--channel-id", default="",
+                   help="channel the export belongs to (kept on every observation)")
+    p.add_argument("--period-start", default="", help="YYYY-MM-DD, the export's start date")
+    p.add_argument("--period-end", default="", help="YYYY-MM-DD, the export's end date")
+    p.add_argument("--note", default="",
+                   help="what the video looked like at the time, e.g. "
+                        "'thumbnail v2' (the content version this period covers)")
     args = p.parse_args()
 
     path = Path(args.csv).expanduser()
@@ -86,6 +102,7 @@ def run():
     col_vis = find_column(fields, "views")
 
     registros = []
+    ahora = datetime.now().isoformat(timespec="seconds")
     for row in rows:
         vid = (row.get(col_video) or "").strip()
         # Studio includes a "Total" row that is not a video.
@@ -94,9 +111,10 @@ def run():
         registros.append({
             "video_id": vid,
             "title": row.get(col_tit, "").strip() if col_tit else None,
-            "ctr_pct": num(row.get(col_ctr)),
-            "impressions": int(num(row.get(col_imp))) if col_imp else None,
-            "views": int(num(row.get(col_vis))) if col_vis else None,
+            # None = the cell was empty. It is NOT a CTR of 0.
+            "ctr_pct": num(row.get(col_ctr), "pct"),
+            "impressions": _int(num(row.get(col_imp), "int")) if col_imp else None,
+            "views": _int(num(row.get(col_vis), "int")) if col_vis else None,
         })
 
     if not registros:
@@ -108,21 +126,44 @@ def run():
         previo = {r["video_id"]: r for r in json.loads(
             DESTINO.read_text(encoding="utf-8"))["videos"]}
     previo.update({r["video_id"]: r for r in registros})
-    ordenados = sorted(previo.values(), key=lambda r: r["ctr_pct"], reverse=True)
+    # Videos with no CTR sort last; a CTR of 0 sorts as the 0 it is.
+    ordenados = sorted(previo.values(),
+                       key=lambda r: (r["ctr_pct"] is None, -(r["ctr_pct"] or 0)))
     DESTINO.write_text(json.dumps(
         {"origin": str(path), "videos": ordenados}, ensure_ascii=False, indent=2),
         encoding="utf-8")
 
-    ctrs = [r["ctr_pct"] for r in ordenados if r["ctr_pct"]]
+    database.add_studio_observations(database.connect(), [
+        {"imported_at": ahora, "channel_id": args.channel_id or None,
+         "period_start": args.period_start or None,
+         "period_end": args.period_end or None,
+         "content_version": args.note or None, **r} for r in registros])
+
+    resumen = performance.ctr_summary(registros)
+    conocidos = [r for r in ordenados if r["ctr_pct"] is not None]
     env = envelope(TOOL, SOURCE_API, {
         "ingested": len(registros),
         "running_total": len(ordenados),
-        "mean_ctr": round(sum(ctrs) / len(ctrs), 2) if ctrs else None,
-        "best": ordenados[0] if ordenados else None,
-        "worst": ordenados[-1] if ordenados else None,
+        **resumen,
+        "best": conocidos[0] if conocidos else None,
+        "worst": conocidos[-1] if conocidos else None,
         "saved_to": str(DESTINO),
-    }, {"csv": str(path)}, False, notes=[
+        "observations_appended_to": str(database.DB_PATH) + " (studio_observations)",
+    }, {"csv": str(path), "channel_id": args.channel_id or None,
+        "period": [args.period_start or None, args.period_end or None]},
+        False, notes=[
         "CTR and impressions are real Studio data, not estimates.",
+        "`weighted_ctr_pct` is the CTR of the pooled impressions "
+        "(sum(impressions x ctr) / sum(impressions)): the channel's real CTR. "
+        "`simple_mean_ctr_pct` weights every video equally, so a tiny video "
+        "counts as much as a huge one. They answer different questions: say "
+        "which one you quote.",
+        "A CTR of 0 is kept (it is a result); an empty cell is excluded and "
+        "counted in `videos_missing_ctr`.",
+        "Numbers are parsed in both Spanish (5,3 / 1.234) and English formats.",
+        "`running_total` and `best`/`worst` merge exports of different periods "
+        "(latest value per video wins). For before/after comparisons use "
+        "the `studio_observations` table (`history.py ctr --video ID`), which keeps every import.",
         "With this you can now check score_titles.py against real CTR and "
         "set `validated_against_ctr: true` in the rubric.",
     ])

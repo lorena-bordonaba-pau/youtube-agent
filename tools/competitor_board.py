@@ -16,7 +16,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from lib import auth, yt_data
+from lib import auth, database, performance, yt_data
 from lib.contract import (DATA_DIR, EXIT_NO_DATA, SOURCE_DERIVED, ToolError,
                           emit, envelope, main, parser)
 
@@ -64,13 +64,13 @@ def score(stats: list[dict]) -> tuple[float, float]:
                     if s["views"] >= 1000 and s["likes"] > 0 else None)
     lpks = [s["lpk"] for s in stats if s["lpk"] is not None]
     median_lpk = statistics.median(lpks) if lpks else 0
-    first_median = statistics.median([s["views"] for s in stats]) if stats else 0
+    first_median = performance.baseline(s["views"] for s in stats)
     for s in stats:
         s["ad_suspect"] = bool(median_lpk and s["lpk"] is not None
                                and s["views"] > first_median
                                and s["lpk"] < AD_LIKE_SHARE * median_lpk)
     organic = [s["views"] for s in stats if not s["ad_suspect"]]
-    return (statistics.median(organic) if organic else 0), median_lpk
+    return performance.baseline(organic), median_lpk
 
 
 def resolve(yt, ref: str) -> dict | None:
@@ -143,7 +143,7 @@ def build_channel(yt, ref: str, cutoff: datetime, min_seconds: int,
             "title": s["title"],
             "published_at": s["published_at"],
             "views": s["views"],
-            "ratio": round(s["views"] / median, 2) if median else None,
+            "ratio": performance.relative(s["views"], median),
             "vph": round(s["views"] / hours, 1),
             "lpk": round(s["lpk"], 1) if s["lpk"] is not None else None,
             "like_share": round(s["lpk"] / median_lpk, 2)
@@ -234,6 +234,14 @@ def run():
         mine = [v for v in videos if v["ch"] == ch["key"]]
         (out / "ch" / f"{ch['key']}.json").write_text(json.dumps(mine, ensure_ascii=False))
         written.add(ch["key"])
+    # Keep a reading of every video on every sync. The page's files are replaced
+    # each time, so without this a video's growth between two syncs is lost,
+    # and growth is what separates "taking off" from "already took off".
+    by_ch = {c["key"]: c for c in channels}
+    database.add_video_observations(database.connect(), [
+        {"channel_key": v["ch"], "video_id": v["id"], "title": v["title"],
+         "published_at": v["published_at"], "views": v["views"],
+         "own": by_ch.get(v["ch"], {}).get("own", False)} for v in videos])
     (out / "index.json").write_text(json.dumps({
         "generated_at": _now().isoformat(timespec="seconds"),
         "source": SOURCE_DERIVED,

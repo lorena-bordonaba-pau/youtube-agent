@@ -14,6 +14,7 @@ The result is a RELATIVE RANKING among the keywords compared, marked as
 """
 import json
 import statistics
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
@@ -39,33 +40,81 @@ TOOL = "kw_research"
 ABC = "abcdefghijklmnopqrstuvwxyz"
 
 
-def suggestions(q: str, hl: str = LANG, gl: str = REGION) -> list[str]:
+def fetch_suggestions(q: str, hl: str = LANG, gl: str = REGION) -> dict:
+    """One autocomplete call, with an honest status.
+
+    success      the call worked and returned suggestions
+    no_results   the call worked and there were none (a real signal)
+    rate_limited the source refused us (HTTP 429/403): says nothing about demand
+    unavailable  network or parsing failure: says nothing about demand
+
+    An empty list used to mean all four. A dead connection read as "nobody
+    searches this".
+    """
     url = ("https://suggestqueries.google.com/complete/search"
            f"?client=firefox&ds=yt&hl={hl}&gl={gl}&q={urllib.parse.quote(q)}")
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     try:
         with urllib.request.urlopen(req, timeout=15) as r:
-            return json.loads(r.read().decode("utf-8", errors="replace"))[1]
-    except Exception:  # noqa: BLE001 — without suggestions, carry on with the other signalses
-        return []
+            items = json.loads(r.read().decode("utf-8", errors="replace"))[1]
+    except urllib.error.HTTPError as e:
+        return {"status": "rate_limited" if e.code in (403, 429) else "unavailable",
+                "items": [], "error": f"HTTP {e.code}"}
+    except Exception as e:  # noqa: BLE001 — network/JSON failure: report, do not hide
+        return {"status": "unavailable", "items": [], "error": type(e).__name__}
+    return {"status": "success" if items else "no_results", "items": items}
+
+
+def suggestions(q: str, hl: str = LANG, gl: str = REGION) -> list[str]:
+    """Back-compat: just the items. Prefer fetch_suggestions()."""
+    return fetch_suggestions(q, hl, gl)["items"]
+
+
+def _rollup(statuses: list[str]) -> str:
+    """Overall status of several calls."""
+    bad = [s for s in statuses if s in ("unavailable", "rate_limited")]
+    if not bad:
+        return "success" if "success" in statuses else "no_results"
+    if len(bad) == len(statuses):
+        return "rate_limited" if "rate_limited" in bad else "unavailable"
+    return "partial"
 
 
 def demanda(kw: str, deep: bool) -> dict:
-    """Demand signal: the variants YouTube suggests for the keyword."""
-    base_sug = suggestions(kw)
-    todas = list(base_sug)
+    """Demand signal: the variants YouTube suggests for the keyword.
+
+    When the source fails the score is None, not 0: unknown is not "no demand".
+    """
+    first = fetch_suggestions(kw)
+    todas = list(first["items"])
+    statuses = [first["status"]]
     if deep:
         for letra in ABC:
-            todas.extend(suggestions(f"{kw} {letra}"))
+            r = fetch_suggestions(f"{kw} {letra}")
+            todas.extend(r["items"])
+            statuses.append(r["status"])
+    status = _rollup(statuses)
+    failed = sum(s in ("unavailable", "rate_limited") for s in statuses)
     unicas = sorted({s for s in todas if kw.lower() in s.lower()})
     # The exact keyword coming back first signals genuine search intent.
-    exacta = bool(base_sug) and base_sug[0].strip().lower() == kw.strip().lower()
-    return {
+    exacta = bool(first["items"]) and first["items"][0].strip().lower() == kw.strip().lower()
+    out = {
+        "demand_status": status,
+        "calls": len(statuses),
+        "calls_failed": failed,
         "variants": len(unicas),
         "suggestions": unicas[:40],
         "is_exact_suggestion": exacta,
         "demand_score": min(100, round(len(unicas) * 2.5 + (20 if exacta else 0))),
     }
+    if status in ("unavailable", "rate_limited"):
+        out["demand_score"] = None
+        out["demand_note"] = ("Suggestion source failed; demand is UNKNOWN, "
+                              "not zero. Retry later.")
+    elif status == "partial":
+        out["demand_note"] = (f"{failed} of {len(statuses)} calls failed; the "
+                              "score is a lower bound.")
+    return out
 
 
 def competitors(kw: str, use_cache: bool) -> dict:
@@ -119,19 +168,30 @@ def run():
         d = demanda(kw, args.deep)
         c = ({} if args.no_competition
              else competitors(kw, not args.no_cache))
-        # Opportunity = high demand, low competition, plus the age gap.
-        oportunidad = (d["demand_score"] - c.get("competition_score", 0) * 0.6
-                       + c.get("age_gap_bonus", 0))
+        # Opportunity = high demand, low competition, plus the age gap. With no
+        # demand reading there is no opportunity score either.
+        if d["demand_score"] is None:
+            opp = None
+        else:
+            oportunidad = (d["demand_score"] - c.get("competition_score", 0) * 0.6
+                           + c.get("age_gap_bonus", 0))
+            opp = max(0, min(100, round(oportunidad)))
         out.append({
             "keyword": kw,
-            "opportunity_score": max(0, min(100, round(oportunidad))),
+            "opportunity_score": opp,
             **d, **c,
         })
 
-    out.sort(key=lambda x: x["opportunity_score"], reverse=True)
+    out.sort(key=lambda x: (x["opportunity_score"] is None,
+                            -(x["opportunity_score"] or 0)))
     env = envelope(TOOL, SOURCE_HEURISTIC, out,
                 {"kw": keywords, "deep": args.deep}, False,
                 notes=[
+                    "`demand_status`: success / no_results / partial / "
+                    "unavailable / rate_limited. Only no_results means 'nothing "
+                    "suggested'. unavailable and rate_limited mean the source "
+                    "failed: demand is unknown, and the keyword must NOT be "
+                    "reported as having no demand.",
                     "NOT search volume. It is a relative ranking among the keywords "
                     "compared within this same run.",
                     "Comparing two runs with different keywords is not valid.",
@@ -139,7 +199,8 @@ def run():
                     "terms people actually reached the channel through.",
                 ])
     emit(env, args, lambda e: base.md_header(e) + "\n" + base.md_table(
-        e["data"], ["keyword", "opportunity_score", "demand_score", "variants",
+        e["data"], ["keyword", "opportunity_score", "demand_status", "demand_score",
+                    "variants",
                     "competition_score", "median_views", "median_age_days"]))
 
 
